@@ -33,6 +33,8 @@ Launcher = Callable[[list[str], Path | None], int]
 InputFn = Callable[[str], str]
 
 _MIN_DT = datetime.min.replace(tzinfo=UTC)
+DEFAULT_SEARCH_LIMIT = 20
+DEFAULT_LIST_LIMIT = 10
 
 
 def search_sessions(
@@ -227,7 +229,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "query",
         nargs="*",
-        help="Search string (multiple words are joined with spaces).",
+        help=(
+            "Search string (multiple words are joined with spaces). "
+            "Omit to list the 10 most recent sessions."
+        ),
     )
     parser.add_argument(
         "-a",
@@ -243,7 +248,7 @@ def build_parser() -> argparse.ArgumentParser:
         "-l",
         "--list",
         action="store_true",
-        help="List recent sessions instead of searching for a string.",
+        help="List recent sessions (default when no query is provided).",
     )
     parser.add_argument(
         "--agents",
@@ -270,8 +275,11 @@ def build_parser() -> argparse.ArgumentParser:
         "-n",
         "--limit",
         type=int,
-        default=20,
-        help="Maximum number of sessions to show (default: 20, 0 for unlimited).",
+        default=None,
+        help=(
+            "Maximum number of sessions to show "
+            "(default: 20 for search, 10 when no query is given; 0 for unlimited)."
+        ),
     )
     action_group = parser.add_mutually_exclusive_group()
     action_group.add_argument(
@@ -336,11 +344,12 @@ def run(
         return 0
 
     query = " ".join(args.query).strip()
-    if not query and not args.list:
-        parser.print_help(err)
-        return 2
-
-    if args.limit < 0:
+    limit = (
+        args.limit
+        if args.limit is not None
+        else (DEFAULT_SEARCH_LIMIT if query else DEFAULT_LIST_LIMIT)
+    )
+    if limit < 0:
         print("Error: --limit must be >= 0.", file=err)
         return 2
 
@@ -352,7 +361,7 @@ def run(
         query=query,
         case_sensitive=args.case_sensitive,
         cwd_filter=cwd_filter,
-        limit=args.limit,
+        limit=limit,
     )
     matches = search_sessions(selected_providers, options)
     provider_by_name = {p.name: p for p in selected_providers}

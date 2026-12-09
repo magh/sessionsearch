@@ -31,6 +31,9 @@ uv run sessionsearch --help
 ## Usage
 
 ```bash
+# List the 10 most recent sessions across all detected agents
+sessionsearch
+
 # Search across all detected agents (prints results by default)
 sessionsearch "ccbs import"
 
@@ -49,9 +52,9 @@ sessionsearch -a copilot,codex "kubernetes"
 # Filter to sessions from the current directory
 sessionsearch --here "migration"
 
-# List recent sessions (combine with -p to pick or -r for most recent)
-sessionsearch --list
-sessionsearch --list -p
+# List recent sessions with custom limit, or combine with -p / -r
+sessionsearch -n 25
+sessionsearch -p
 
 # Preview the resume command without launching the agent
 sessionsearch -r --dry-run "ccbs import"

@@ -313,3 +313,47 @@ def test_dry_run_without_resume_prints_commands(tmp_path: Path) -> None:
     assert "cmd:" in text
     assert "codex --resume cdx-3333-cccc" in text
     assert "copilot --resume cop-1111-aaaa" in text
+
+
+def test_no_query_lists_last_10_sessions_by_default(tmp_path: Path) -> None:
+    many_sessions = [
+        SessionMatch(
+            agent="copilot",
+            session_id=f"cop-{i:04d}",
+            title=f"Session {i:02d}",
+            cwd=str(tmp_path),
+            updated_at=datetime(2026, 6, 1, 0, i, tzinfo=UTC),
+        )
+        for i in range(15)
+    ]
+    provider = FakeProvider("copilot", many_sessions)
+
+    out = io.StringIO()
+    code = run(
+        ["--no-color"],
+        providers=[provider],
+        out_stream=out,
+        err_stream=io.StringIO(),
+        is_tty=False,
+    )
+    assert code == 0
+    text = out.getvalue()
+    assert "[1] [copilot]" in text
+    assert "Session 14" in text
+    assert "[10] [copilot]" in text
+    assert "Session 05" in text
+    assert "[11]" not in text
+    assert "Session 04" not in text
+
+    # Explicit --limit still overrides the 10-session default
+    out_custom = io.StringIO()
+    code_custom = run(
+        ["--no-color", "-n", "12"],
+        providers=[provider],
+        out_stream=out_custom,
+        err_stream=io.StringIO(),
+        is_tty=False,
+    )
+    assert code_custom == 0
+    assert "[12] [copilot]" in out_custom.getvalue()
+    assert "[13]" not in out_custom.getvalue()
