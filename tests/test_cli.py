@@ -81,19 +81,19 @@ def _sample_providers(tmp_path: Path) -> list[SessionProvider]:
                 SessionMatch(
                     agent="copilot",
                     session_id="cop-1111-aaaa",
-                    title="Fix CCBS importer bug",
+                    title="Fix alpha parser bug",
                     updated_at=datetime(2026, 12, 7, 9, 0, tzinfo=UTC),
                     cwd=str(proj_a),
-                    snippet="Investigate CCBS zip parsing failure",
+                    snippet="Investigate alpha input parsing failure",
                     extra={"branch": "main"},
                 ),
                 SessionMatch(
                     agent="copilot",
                     session_id="cop-2222-bbbb",
-                    title="Unique Phoenix refactor",
+                    title="Unique beta cleanup",
                     updated_at=datetime(2026, 12, 6, 14, 0, tzinfo=UTC),
                     cwd=str(proj_a),
-                    snippet="Clean up Phoenix worker pool",
+                    snippet="Clean up beta worker pool",
                 ),
             ],
         ),
@@ -103,10 +103,10 @@ def _sample_providers(tmp_path: Path) -> list[SessionProvider]:
                 SessionMatch(
                     agent="codex",
                     session_id="cdx-3333-cccc",
-                    title="Review CCBS Jira tickets",
+                    title="Review alpha issue list",
                     updated_at=datetime(2026, 12, 7, 10, 0, tzinfo=UTC),
                     cwd=str(proj_b),
-                    snippet="Check CCBS Jira coverage",
+                    snippet="Check alpha test coverage",
                 ),
             ],
         ),
@@ -127,7 +127,7 @@ def test_default_prints_matches_without_resuming_or_prompting(tmp_path: Path) ->
     out = io.StringIO()
     err = io.StringIO()
     code = run(
-        ["--no-color", "phoenix"],
+        ["--no-color", "beta"],
         providers=_sample_providers(tmp_path),
         out_stream=out,
         err_stream=err,
@@ -138,7 +138,7 @@ def test_default_prints_matches_without_resuming_or_prompting(tmp_path: Path) ->
     assert code == 0
     assert launched == []
     assert "[1] [copilot]" in out.getvalue()
-    assert "Unique Phoenix refactor" in out.getvalue()
+    assert "Unique beta cleanup" in out.getvalue()
 
 
 def test_resume_flag_resumes_first_match_in_list(tmp_path: Path) -> None:
@@ -151,7 +151,7 @@ def test_resume_flag_resumes_first_match_in_list(tmp_path: Path) -> None:
     out = io.StringIO()
     err = io.StringIO()
     code = run(
-        ["--no-color", "-r", "ccbs"],
+        ["--no-color", "-r", "alpha"],
         providers=_sample_providers(tmp_path),
         out_stream=out,
         err_stream=err,
@@ -175,7 +175,7 @@ def test_pick_flag_prompts_and_resumes_selected(tmp_path: Path) -> None:
     out = io.StringIO()
     err = io.StringIO()
     code = run(
-        ["--no-color", "--pick", "ccbs"],
+        ["--no-color", "--pick", "alpha"],
         providers=_sample_providers(tmp_path),
         out_stream=out,
         err_stream=err,
@@ -202,7 +202,7 @@ def test_pick_cancel_returns_zero_without_launching(tmp_path: Path) -> None:
     out = io.StringIO()
     err = io.StringIO()
     code = run(
-        ["-p", "ccbs"],
+        ["-p", "alpha"],
         providers=_sample_providers(tmp_path),
         out_stream=out,
         err_stream=err,
@@ -218,7 +218,7 @@ def test_dry_run_and_json_and_agent_filtering(tmp_path: Path) -> None:
     out = io.StringIO()
     err = io.StringIO()
     code = run(
-        ["-r", "--dry-run", "-a", "copilot", "ccbs"],
+        ["-r", "--dry-run", "-a", "copilot", "alpha"],
         providers=_sample_providers(tmp_path),
         out_stream=out,
         err_stream=err,
@@ -229,7 +229,7 @@ def test_dry_run_and_json_and_agent_filtering(tmp_path: Path) -> None:
 
     json_out = io.StringIO()
     json_code = run(
-        ["--json", "ccbs"],
+        ["--json", "alpha"],
         providers=_sample_providers(tmp_path),
         out_stream=json_out,
         err_stream=io.StringIO(),
@@ -285,7 +285,7 @@ def test_agents_status_and_alias_resolution(tmp_path: Path) -> None:
 def test_pick_requires_tty_and_resume_pick_mutually_exclusive(tmp_path: Path) -> None:
     err = io.StringIO()
     code = run(
-        ["--no-color", "-p", "ccbs"],
+        ["--no-color", "-p", "alpha"],
         providers=_sample_providers(tmp_path),
         out_stream=io.StringIO(),
         err_stream=err,
@@ -295,14 +295,14 @@ def test_pick_requires_tty_and_resume_pick_mutually_exclusive(tmp_path: Path) ->
     assert "--pick requires an interactive terminal" in err.getvalue()
 
     with pytest.raises(SystemExit) as exc_info:
-        run(["-r", "-p", "ccbs"], providers=_sample_providers(tmp_path))
+        run(["-r", "-p", "alpha"], providers=_sample_providers(tmp_path))
     assert exc_info.value.code == 2
 
 
 def test_dry_run_without_resume_prints_commands(tmp_path: Path) -> None:
     out = io.StringIO()
     code = run(
-        ["--no-color", "--dry-run", "ccbs"],
+        ["--no-color", "--dry-run", "alpha"],
         providers=_sample_providers(tmp_path),
         out_stream=out,
         err_stream=io.StringIO(),

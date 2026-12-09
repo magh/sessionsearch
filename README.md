@@ -35,32 +35,32 @@ uv run sessionsearch --help
 sessionsearch
 
 # Search across all detected agents (prints results by default)
-sessionsearch "ccbs import"
+sessionsearch "search term"
 
 # Resume the first (most recent) matching session directly
-sessionsearch -r "ccbs import"
+sessionsearch -r "search term"
 
 # Show matches and prompt to pick one by number
-sessionsearch -p "ccbs import"
+sessionsearch -p "search term"
 
 # Search only Copilot CLI sessions
-sessionsearch -a copilot AON360SDM-11696
+sessionsearch -a copilot "search term"
 
 # Search multiple specific agents
-sessionsearch -a copilot,codex "kubernetes"
+sessionsearch -a copilot,codex "search term"
 
 # Filter to sessions from the current directory
-sessionsearch --here "migration"
+sessionsearch --here "search term"
 
 # List recent sessions with custom limit, or combine with -p / -r
 sessionsearch -n 25
 sessionsearch -p
 
 # Preview the resume command without launching the agent
-sessionsearch -r --dry-run "ccbs import"
+sessionsearch -r --dry-run "search term"
 
 # Output matches as JSON
-sessionsearch --json "refactor"
+sessionsearch --json "search term"
 
 # Show supported agents, binary availability, and session store paths
 sessionsearch --agents
