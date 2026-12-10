@@ -14,7 +14,7 @@ class SearchOptions:
     query: str
     case_sensitive: bool = False
     cwd_filter: str | None = None
-    limit: int = 20
+    limit: int = 10
 
 
 @dataclass(frozen=True, slots=True)
