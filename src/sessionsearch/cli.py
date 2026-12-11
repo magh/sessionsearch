@@ -32,10 +32,14 @@ from sessionsearch.viewer import open_in_browser, write_session_html
 
 Launcher = Callable[[list[str], Path | None], int]
 BrowserOpener = Callable[[Path], bool]
-InputFn = Callable[[str], str]
 
 _MIN_DT = datetime.min.replace(tzinfo=UTC)
 DEFAULT_LIMIT = 10
+
+_VALUE_SHORT_OPTS = frozenset({"a", "w", "l"})
+_VALUE_LONG_OPTS = frozenset({"--agent", "--workdir", "--limit"})
+_OPTIONAL_INDEX_SHORT_TO_LONG = {"r": "--resume", "v": "--view"}
+_OPTIONAL_INDEX_LONG_OPTS = frozenset({"--resume", "--view"})
 
 
 def search_sessions(
@@ -116,33 +120,6 @@ def format_match_entry(
         lines.append(f"    {colorize(source_prefix, ANSI_DIM, use_color=use_color)}{highlighted}")
 
     return "\n".join(lines)
-
-
-def prompt_selection(
-    count: int,
-    *,
-    input_fn: InputFn = input,
-    err_stream: TextIO | None = None,
-) -> int | None:
-    """Prompt the user to pick a numbered session (1..count). Returns 0-based index or None."""
-    err = err_stream if err_stream is not None else sys.stderr
-    prompt = f"Select session [1-{count}] (q to cancel): "
-    while True:
-        try:
-            raw = input_fn(prompt).strip()
-        except (EOFError, KeyboardInterrupt):
-            print("", file=err)
-            return None
-
-        if not raw or raw.lower() in ("q", "quit", "exit"):
-            return None
-
-        if raw.isdigit():
-            choice = int(raw)
-            if 1 <= choice <= count:
-                return choice - 1
-
-        print(f"Please enter a number between 1 and {count}, or 'q' to cancel.", file=err)
 
 
 def _default_launcher(cmd: list[str], cwd: Path | None) -> int:
@@ -263,12 +240,98 @@ def _print_agents_table(
         print(line, file=out)
 
 
+def _is_ascii_digits(arg: str) -> bool:
+    return bool(arg) and arg.isascii() and arg.isdigit()
+
+
+def _positive_int(raw: str) -> int:
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid positive integer: {raw!r}") from exc
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"must be >= 1, got {value}")
+    return value
+
+
+def _normalize_argv(argv: Sequence[str]) -> list[str]:
+    """Normalize optional numeric arguments on -r/--resume and -v/--view.
+
+    Allows `-r query` (defaults to #1) alongside `-r 3 query`, `-r3 query`,
+    `query -r 3`, and bundled short flags like `-rd query` or `-dr 3 query`.
+    """
+    normalized: list[str] = []
+    i = 0
+    total = len(argv)
+
+    while i < total:
+        arg = argv[i]
+        if arg == "--":
+            normalized.extend(argv[i:])
+            break
+
+        if arg in _VALUE_LONG_OPTS:
+            normalized.append(arg)
+            if i + 1 < total:
+                normalized.append(argv[i + 1])
+                i += 2
+            else:
+                i += 1
+            continue
+
+        if arg in _OPTIONAL_INDEX_LONG_OPTS:
+            if i + 1 < total and _is_ascii_digits(argv[i + 1]):
+                normalized.append(f"{arg}={argv[i + 1]}")
+                i += 2
+            else:
+                normalized.append(f"{arg}=1")
+                i += 1
+            continue
+
+        if arg.startswith("-") and not arg.startswith("--") and len(arg) > 1:
+            cluster = arg[1:]
+            consumed_next = False
+            for pos, ch in enumerate(cluster):
+                rest = cluster[pos + 1 :]
+                if ch in _VALUE_SHORT_OPTS:
+                    if rest:
+                        normalized.append(f"-{ch}{rest}")
+                    else:
+                        normalized.append(f"-{ch}")
+                        if i + 1 < total:
+                            normalized.append(argv[i + 1])
+                            consumed_next = True
+                    break
+                if ch in _OPTIONAL_INDEX_SHORT_TO_LONG:
+                    long_opt = _OPTIONAL_INDEX_SHORT_TO_LONG[ch]
+                    if rest and _is_ascii_digits(rest):
+                        normalized.append(f"{long_opt}={rest}")
+                        break
+                    if rest:
+                        normalized.append(f"{long_opt}=1")
+                        continue
+                    if i + 1 < total and _is_ascii_digits(argv[i + 1]):
+                        normalized.append(f"{long_opt}={argv[i + 1]}")
+                        consumed_next = True
+                    else:
+                        normalized.append(f"{long_opt}=1")
+                    break
+                normalized.append(f"-{ch}")
+            i += 2 if consumed_next else 1
+            continue
+
+        normalized.append(arg)
+        i += 1
+
+    return normalized
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Create the top-level CLI argument parser."""
     parser = argparse.ArgumentParser(
         prog="sessionsearch",
         description=(
-            "Search AI agent sessions and resume matching conversations "
+            "Search AI agent sessions and view or resume matching conversations "
             "(Copilot CLI, Codex, Pi, Claude Code, OpenCode, Hermes, OpenClaw)."
         ),
     )
@@ -277,8 +340,36 @@ def build_parser() -> argparse.ArgumentParser:
         nargs="*",
         help=(
             "Search string (multiple words are joined with spaces). "
-            "Omit to list the 10 most recent sessions."
+            f"Omit to list the {DEFAULT_LIMIT} most recent sessions."
         ),
+    )
+    action_group = parser.add_mutually_exclusive_group()
+    action_group.add_argument(
+        "-r",
+        "--resume",
+        nargs="?",
+        const=1,
+        type=_positive_int,
+        metavar="N",
+        help="Resume session #N from the results (default: 1, most recent match).",
+    )
+    action_group.add_argument(
+        "-v",
+        "--view",
+        nargs="?",
+        const=1,
+        type=_positive_int,
+        metavar="N",
+        help=(
+            "Render session #N as a formatted static HTML page and open it "
+            "in the default browser (default: 1, most recent match)."
+        ),
+    )
+    action_group.add_argument(
+        "-j",
+        "--json",
+        action="store_true",
+        help="Output matches as JSON.",
     )
     parser.add_argument(
         "-a",
@@ -291,15 +382,10 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
-        "-l",
-        "--list",
-        action="store_true",
-        help="List recent sessions (default when no query is provided).",
-    )
-    parser.add_argument(
-        "--agents",
-        action="store_true",
-        help="Show supported agents, installed CLI status, and local data paths.",
+        "-w",
+        "--workdir",
+        metavar="DIR",
+        help="Only include sessions inside DIR (use '.' for the current working directory).",
     )
     parser.add_argument(
         "-c",
@@ -308,58 +394,27 @@ def build_parser() -> argparse.ArgumentParser:
         help="Perform case-sensitive substring matching.",
     )
     parser.add_argument(
-        "--cwd",
-        metavar="DIR",
-        help="Only include sessions whose working directory is inside DIR.",
-    )
-    parser.add_argument(
-        "--here",
-        action="store_true",
-        help="Only include sessions for the current working directory.",
-    )
-    parser.add_argument(
-        "-n",
+        "-l",
         "--limit",
         type=int,
         default=DEFAULT_LIMIT,
+        metavar="N",
         help=f"Maximum number of sessions to show (default: {DEFAULT_LIMIT}; 0 for unlimited).",
     )
-    action_group = parser.add_mutually_exclusive_group()
-    action_group.add_argument(
-        "-r",
-        "--resume",
-        action="store_true",
-        help="Automatically resume the first (most recent) matching session.",
-    )
-    action_group.add_argument(
-        "-p",
-        "--pick",
-        action="store_true",
-        help=(
-            "Prompt to pick a matching session by number "
-            "(resumes by default, or opens in browser with --view)."
-        ),
-    )
     parser.add_argument(
-        "-v",
-        "--view",
-        action="store_true",
-        help=(
-            "Render the matching session as a formatted static HTML page "
-            "and open it in the default browser."
-        ),
-    )
-    parser.add_argument(
+        "-d",
         "--dry-run",
         action="store_true",
-        help="Print the resume command (or generated HTML path with --view) without executing it.",
+        help="Print the resume command (or generated HTML path with -v) without executing it.",
     )
     parser.add_argument(
-        "--json",
+        "-s",
+        "--status",
         action="store_true",
-        help="Output matches as JSON.",
+        help="Show supported agents, installed CLI status, and local data paths.",
     )
     parser.add_argument(
+        "-n",
         "--no-color",
         action="store_true",
         help="Disable ANSI color output.",
@@ -373,7 +428,6 @@ def run(
     providers: list[SessionProvider] | None = None,
     out_stream: TextIO | None = None,
     err_stream: TextIO | None = None,
-    input_fn: InputFn = input,
     is_tty: bool | None = None,
     launcher: Launcher | None = None,
     browser_opener: BrowserOpener | None = None,
@@ -383,10 +437,8 @@ def run(
     out = out_stream if out_stream is not None else sys.stdout
     err = err_stream if err_stream is not None else sys.stderr
     parser = build_parser()
-    args = parser.parse_args(list(argv) if argv is not None else None)
-
-    if args.resume and args.view:
-        parser.error("argument -v/--view: not allowed with argument -r/--resume")
+    raw_argv = list(argv) if argv is not None else sys.argv[1:]
+    args = parser.parse_intermixed_args(_normalize_argv(raw_argv))
 
     all_providers = providers if providers is not None else default_providers()
     try:
@@ -395,11 +447,10 @@ def run(
         print(f"Error: {exc}", file=err)
         return 2
 
-    interactive = is_tty if is_tty is not None else sys.stdin.isatty()
     stdout_tty = is_tty if is_tty is not None else out.isatty()
     use_color = not args.no_color and not os.environ.get("NO_COLOR") and stdout_tty
 
-    if args.agents:
+    if args.status:
         _print_agents_table(selected_providers, use_color=use_color, out=out)
         return 0
 
@@ -408,15 +459,14 @@ def run(
         print("Error: --limit must be >= 0.", file=err)
         return 2
 
-    cwd_filter: str | None = args.cwd
-    if args.here:
-        cwd_filter = str(Path.cwd())
+    selected_index: int | None = args.resume if args.resume is not None else args.view
+    search_limit = selected_index if selected_index is not None else args.limit
 
     options = SearchOptions(
         query=query,
         case_sensitive=args.case_sensitive,
-        cwd_filter=cwd_filter,
-        limit=args.limit,
+        cwd_filter=args.workdir,
+        limit=search_limit,
     )
     matches = search_sessions(selected_providers, options)
     provider_by_name = {p.name: p for p in selected_providers}
@@ -438,30 +488,35 @@ def run(
             print("No sessions found.", file=err)
         return 1
 
-    if args.resume:
-        match = matches[0]
+    if selected_index is not None:
+        if selected_index > len(matches):
+            noun = "session" if len(matches) == 1 else "sessions"
+            print(
+                f"Session #{selected_index} not found (only {len(matches)} matching {noun}).",
+                file=err,
+            )
+            return 1
+        chosen = matches[selected_index - 1]
+        if args.view is not None:
+            return view_session(
+                provider_by_name[chosen.agent],
+                chosen,
+                query=query,
+                dry_run=args.dry_run,
+                use_color=use_color,
+                out_stream=out,
+                err_stream=err,
+                browser_opener=browser_opener,
+                output_dir=view_output_dir,
+            )
         return resume_session(
-            provider_by_name[match.agent],
-            match,
+            provider_by_name[chosen.agent],
+            chosen,
             dry_run=args.dry_run,
             use_color=use_color,
             out_stream=out,
             err_stream=err,
             launcher=launcher,
-        )
-
-    if args.view and not args.pick:
-        match = matches[0]
-        return view_session(
-            provider_by_name[match.agent],
-            match,
-            query=query,
-            dry_run=args.dry_run,
-            use_color=use_color,
-            out_stream=out,
-            err_stream=err,
-            browser_opener=browser_opener,
-            output_dir=view_output_dir,
         )
 
     for idx, match in enumerate(matches, start=1):
@@ -472,7 +527,7 @@ def run(
             case_sensitive=args.case_sensitive,
             use_color=use_color,
         )
-        if args.dry_run and not args.pick:
+        if args.dry_run:
             prov = provider_by_name[match.agent]
             cmd_text = format_command(prov.resume_command(match), prov.resume_cwd(match))
             entry = f"{entry}\n    {colorize('cmd: ', ANSI_DIM, use_color=use_color)}{cmd_text}"
@@ -480,41 +535,7 @@ def run(
         if idx < len(matches):
             print("", file=out)
 
-    if not args.pick:
-        return 0
-
-    if not interactive:
-        print("Error: --pick requires an interactive terminal.", file=err)
-        return 2
-
-    print("", file=out)
-    picked_index = prompt_selection(len(matches), input_fn=input_fn, err_stream=err)
-    if picked_index is None:
-        return 0
-
-    chosen = matches[picked_index]
-    if args.view:
-        return view_session(
-            provider_by_name[chosen.agent],
-            chosen,
-            query=query,
-            dry_run=args.dry_run,
-            use_color=use_color,
-            out_stream=out,
-            err_stream=err,
-            browser_opener=browser_opener,
-            output_dir=view_output_dir,
-        )
-
-    return resume_session(
-        provider_by_name[chosen.agent],
-        chosen,
-        dry_run=args.dry_run,
-        use_color=use_color,
-        out_stream=out,
-        err_stream=err,
-        launcher=launcher,
-    )
+    return 0
 
 
 def main() -> None:

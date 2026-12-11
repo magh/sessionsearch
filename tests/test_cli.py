@@ -1,4 +1,4 @@
-"""Tests for CLI behavior: default listing, --resume, --pick, flags, and errors."""
+"""Tests for CLI behavior: listing, --resume, --view, filtering, flags, and errors."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ import pytest
 from sessionsearch.cli import run
 from sessionsearch.models import SearchOptions, SessionMatch
 from sessionsearch.providers.base import SessionProvider
-from sessionsearch.text import contains_query, extract_snippet
+from sessionsearch.text import contains_query, cwd_matches, extract_snippet
 
 
 class FakeProvider(SessionProvider):
@@ -40,6 +40,8 @@ class FakeProvider(SessionProvider):
     def search(self, options: SearchOptions) -> list[SessionMatch]:
         out: list[SessionMatch] = []
         for match in self._matches:
+            if not cwd_matches(match.cwd, options.cwd_filter):
+                continue
             if not options.query:
                 out.append(match)
                 continue
@@ -114,24 +116,20 @@ def _sample_providers(tmp_path: Path) -> list[SessionProvider]:
     ]
 
 
-def test_default_prints_matches_without_resuming_or_prompting(tmp_path: Path) -> None:
+def test_default_prints_matches_without_resuming(tmp_path: Path) -> None:
     launched: list[list[str]] = []
 
     def fake_launcher(cmd: list[str], _cwd: Path | None) -> int:
         launched.append(cmd)
         return 0
 
-    def fail_input(_prompt: str) -> str:
-        raise AssertionError("default mode should not prompt")
-
     out = io.StringIO()
     err = io.StringIO()
     code = run(
-        ["--no-color", "beta"],
+        ["-n", "beta"],
         providers=_sample_providers(tmp_path),
         out_stream=out,
         err_stream=err,
-        input_fn=fail_input,
         is_tty=True,
         launcher=fake_launcher,
     )
@@ -141,84 +139,165 @@ def test_default_prints_matches_without_resuming_or_prompting(tmp_path: Path) ->
     assert "Unique beta cleanup" in out.getvalue()
 
 
-def test_resume_flag_resumes_first_match_in_list(tmp_path: Path) -> None:
+def test_resume_defaults_to_top_result_and_accepts_optional_index(tmp_path: Path) -> None:
     launched: list[tuple[list[str], Path | None]] = []
 
     def fake_launcher(cmd: list[str], cwd: Path | None) -> int:
         launched.append((cmd, cwd))
         return 0
 
-    out = io.StringIO()
+    # -r without number selects #1 (newest: codex at 10:00)
     err = io.StringIO()
     code = run(
-        ["--no-color", "-r", "alpha"],
+        ["-n", "-r", "alpha"],
         providers=_sample_providers(tmp_path),
-        out_stream=out,
+        out_stream=io.StringIO(),
         err_stream=err,
-        is_tty=True,
+        is_tty=False,
         launcher=fake_launcher,
     )
     assert code == 0
-    # Multiple matches exist; -r takes the first (newest: codex at 10:00)
-    assert launched == [(["codex", "--resume", "cdx-3333-cccc"], tmp_path / "proj_b")]
+    assert launched[-1] == (["codex", "--resume", "cdx-3333-cccc"], tmp_path / "proj_b")
     assert "Resuming [codex]" in err.getvalue()
 
+    # -r 2 selects #2 (copilot at 09:00), across argument positions and forms
+    for argv in (
+        ["-r", "2", "alpha"],
+        ["-r2", "alpha"],
+        ["--resume", "2", "alpha"],
+        ["--resume=2", "alpha"],
+        ["alpha", "-r", "2"],
+    ):
+        launched.clear()
+        code = run(
+            argv,
+            providers=_sample_providers(tmp_path),
+            out_stream=io.StringIO(),
+            err_stream=io.StringIO(),
+            is_tty=False,
+            launcher=fake_launcher,
+        )
+        assert code == 0
+        assert launched == [(["copilot", "--resume", "cop-1111-aaaa"], tmp_path / "proj_a")]
 
-def test_pick_flag_prompts_and_resumes_selected(tmp_path: Path) -> None:
-    launched: list[tuple[list[str], Path | None]] = []
-    answers = iter(["invalid", "2"])
+    # -r with no query resumes the most recent session; -r 3 resumes the 3rd most recent
+    launched.clear()
+    assert (
+        run(
+            ["-r"],
+            providers=_sample_providers(tmp_path),
+            out_stream=io.StringIO(),
+            err_stream=io.StringIO(),
+            is_tty=False,
+            launcher=fake_launcher,
+        )
+        == 0
+    )
+    assert launched[-1] == (["codex", "--resume", "cdx-3333-cccc"], tmp_path / "proj_b")
 
-    def fake_launcher(cmd: list[str], cwd: Path | None) -> int:
-        launched.append((cmd, cwd))
-        return 0
+    assert (
+        run(
+            ["-r", "3"],
+            providers=_sample_providers(tmp_path),
+            out_stream=io.StringIO(),
+            err_stream=io.StringIO(),
+            is_tty=False,
+            launcher=fake_launcher,
+        )
+        == 0
+    )
+    assert launched[-1] == (["copilot", "--resume", "cop-2222-bbbb"], tmp_path / "proj_a")
 
+
+def test_resume_and_view_bundled_flags_and_numeric_query_after_double_dash(tmp_path: Path) -> None:
+    provider = FakeProvider(
+        "copilot",
+        [
+            SessionMatch(
+                agent="copilot",
+                session_id="cop-404",
+                title="Fix HTTP 404 error",
+                updated_at=datetime(2026, 12, 7, 10, 0, tzinfo=UTC),
+                cwd=str(tmp_path),
+                snippet="Returning 404 on valid route",
+            ),
+        ],
+    )
+
+    # Bundled -rd prints resume command for #1 matching "404" after --
     out = io.StringIO()
-    err = io.StringIO()
     code = run(
-        ["--no-color", "--pick", "alpha"],
-        providers=_sample_providers(tmp_path),
+        ["-rd", "--", "404"],
+        providers=[provider],
         out_stream=out,
-        err_stream=err,
-        input_fn=lambda _: next(answers),
-        is_tty=True,
-        launcher=fake_launcher,
+        err_stream=io.StringIO(),
+        is_tty=False,
     )
     assert code == 0
-    # Sorted newest-first: [1] is codex (10:00), [2] is copilot (09:00)
-    output_text = out.getvalue()
-    assert "[1] [codex]" in output_text
-    assert "[2] [copilot]" in output_text
-    assert "Please enter a number between 1 and 2" in err.getvalue()
-    assert launched == [(["copilot", "--resume", "cop-1111-aaaa"], tmp_path / "proj_a")]
+    assert "copilot --resume cop-404" in out.getvalue()
 
-
-def test_pick_cancel_returns_zero_without_launching(tmp_path: Path) -> None:
-    launched: list[list[str]] = []
-
-    def fake_launcher(cmd: list[str], _cwd: Path | None) -> int:
-        launched.append(cmd)
-        return 0
-
-    out = io.StringIO()
-    err = io.StringIO()
-    code = run(
-        ["-p", "alpha"],
+    # Bundled -dr2 selects #2 with dry-run
+    out2 = io.StringIO()
+    code2 = run(
+        ["-dr2", "alpha"],
         providers=_sample_providers(tmp_path),
+        out_stream=out2,
+        err_stream=io.StringIO(),
+        is_tty=False,
+    )
+    assert code2 == 0
+    assert "copilot --resume cop-1111-aaaa" in out2.getvalue()
+
+
+def test_selection_out_of_range_and_beyond_default_limit(tmp_path: Path) -> None:
+    many_sessions = [
+        SessionMatch(
+            agent="copilot",
+            session_id=f"cop-{i:04d}",
+            title=f"Session {i:02d}",
+            cwd=str(tmp_path),
+            updated_at=datetime(2026, 6, 1, 0, i, tzinfo=UTC),
+        )
+        for i in range(15)
+    ]
+    provider = FakeProvider("copilot", many_sessions)
+
+    # Selecting #12 works even without passing -l 12
+    out = io.StringIO()
+    code = run(
+        ["-r", "12", "-d"],
+        providers=[provider],
         out_stream=out,
-        err_stream=err,
-        input_fn=lambda _: "q",
-        is_tty=True,
-        launcher=fake_launcher,
+        err_stream=io.StringIO(),
+        is_tty=False,
     )
     assert code == 0
-    assert launched == []
+    assert "copilot --resume cop-0003" in out.getvalue()
+
+    # Out-of-range index reports available count and exits with 1
+    err = io.StringIO()
+    code_oor = run(
+        ["-r", "20", "-d"],
+        providers=[provider],
+        out_stream=io.StringIO(),
+        err_stream=err,
+        is_tty=False,
+    )
+    assert code_oor == 1
+    assert "Session #20 not found (only 15 matching sessions)." in err.getvalue()
+
+    # Zero or non-integer index fails argument parsing with exit code 2
+    for bad_argv in (["-r", "0"], ["-r0"], ["--resume=0"], ["--resume=abc"], ["-v", "0"]):
+        with pytest.raises(SystemExit) as exc_info:
+            run(bad_argv, providers=[provider])
+        assert exc_info.value.code == 2
 
 
 def test_dry_run_and_json_and_agent_filtering(tmp_path: Path) -> None:
     out = io.StringIO()
     err = io.StringIO()
     code = run(
-        ["-r", "--dry-run", "-a", "copilot", "alpha"],
+        ["-r", "-d", "-a", "copilot", "alpha"],
         providers=_sample_providers(tmp_path),
         out_stream=out,
         err_stream=err,
@@ -229,7 +308,7 @@ def test_dry_run_and_json_and_agent_filtering(tmp_path: Path) -> None:
 
     json_out = io.StringIO()
     json_code = run(
-        ["--json", "alpha"],
+        ["-j", "alpha"],
         providers=_sample_providers(tmp_path),
         out_stream=json_out,
         err_stream=io.StringIO(),
@@ -239,6 +318,38 @@ def test_dry_run_and_json_and_agent_filtering(tmp_path: Path) -> None:
     parsed = json.loads(json_out.getvalue())
     assert [item["session_id"] for item in parsed] == ["cdx-3333-cccc", "cop-1111-aaaa"]
     assert parsed[0]["resume_command"] == ["codex", "--resume", "cdx-3333-cccc"]
+
+
+def test_workdir_filter_supports_explicit_and_relative_dot(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    providers = _sample_providers(tmp_path)
+
+    out = io.StringIO()
+    code = run(
+        ["-n", "-w", str(tmp_path / "proj_a"), "alpha"],
+        providers=providers,
+        out_stream=out,
+        err_stream=io.StringIO(),
+        is_tty=False,
+    )
+    assert code == 0
+    assert "cop-1111" in out.getvalue()
+    assert "cdx-3333" not in out.getvalue()
+
+    monkeypatch.chdir(tmp_path / "proj_b")
+    out_dot = io.StringIO()
+    code_dot = run(
+        ["-n", "-w", ".", "alpha"],
+        providers=providers,
+        out_stream=out_dot,
+        err_stream=io.StringIO(),
+        is_tty=False,
+    )
+    assert code_dot == 0
+    assert "cdx-3333" in out_dot.getvalue()
+    assert "cop-1111" not in out_dot.getvalue()
 
 
 def test_no_matches_and_unknown_agent_exit_codes(tmp_path: Path) -> None:
@@ -269,10 +380,10 @@ def test_no_matches_and_unknown_agent_exit_codes(tmp_path: Path) -> None:
     assert "Unknown agent(s): unknown-bot" in err2.getvalue()
 
 
-def test_agents_status_and_alias_resolution(tmp_path: Path) -> None:
+def test_status_flag_and_alias_resolution(tmp_path: Path) -> None:
     out = io.StringIO()
     code = run(
-        ["--agents", "-a", "claude"],
+        ["-s", "-a", "claude"],
         providers=_sample_providers(tmp_path),
         out_stream=out,
         err_stream=io.StringIO(),
@@ -282,27 +393,10 @@ def test_agents_status_and_alias_resolution(tmp_path: Path) -> None:
     assert "claude-code" in out.getvalue()
 
 
-def test_pick_requires_tty_and_resume_pick_mutually_exclusive(tmp_path: Path) -> None:
-    err = io.StringIO()
-    code = run(
-        ["--no-color", "-p", "alpha"],
-        providers=_sample_providers(tmp_path),
-        out_stream=io.StringIO(),
-        err_stream=err,
-        is_tty=False,
-    )
-    assert code == 2
-    assert "--pick requires an interactive terminal" in err.getvalue()
-
-    with pytest.raises(SystemExit) as exc_info:
-        run(["-r", "-p", "alpha"], providers=_sample_providers(tmp_path))
-    assert exc_info.value.code == 2
-
-
-def test_dry_run_without_resume_prints_commands(tmp_path: Path) -> None:
+def test_dry_run_without_action_prints_commands(tmp_path: Path) -> None:
     out = io.StringIO()
     code = run(
-        ["--no-color", "--dry-run", "alpha"],
+        ["-n", "-d", "alpha"],
         providers=_sample_providers(tmp_path),
         out_stream=out,
         err_stream=io.StringIO(),
@@ -330,7 +424,7 @@ def test_no_query_lists_last_10_sessions_by_default(tmp_path: Path) -> None:
 
     out = io.StringIO()
     code = run(
-        ["--no-color"],
+        ["-n"],
         providers=[provider],
         out_stream=out,
         err_stream=io.StringIO(),
@@ -348,7 +442,7 @@ def test_no_query_lists_last_10_sessions_by_default(tmp_path: Path) -> None:
     # Explicit --limit still overrides the 10-session default
     out_custom = io.StringIO()
     code_custom = run(
-        ["--no-color", "-n", "12"],
+        ["-n", "-l", "12"],
         providers=[provider],
         out_stream=out_custom,
         err_stream=io.StringIO(),
@@ -375,7 +469,7 @@ def test_search_defaults_to_10_results_with_blank_lines_between_results(tmp_path
 
     out = io.StringIO()
     code = run(
-        ["--no-color", "alpha"],
+        ["-n", "alpha"],
         providers=[provider],
         out_stream=out,
         err_stream=io.StringIO(),
@@ -393,7 +487,7 @@ def test_search_defaults_to_10_results_with_blank_lines_between_results(tmp_path
 
     out_custom = io.StringIO()
     code_custom = run(
-        ["--no-color", "-n", "12", "alpha"],
+        ["-n", "-l", "12", "alpha"],
         providers=[provider],
         out_stream=out_custom,
         err_stream=io.StringIO(),
@@ -404,7 +498,7 @@ def test_search_defaults_to_10_results_with_blank_lines_between_results(tmp_path
     assert "[13]" not in out_custom.getvalue()
 
 
-def test_view_flag_opens_first_match_in_browser(tmp_path: Path) -> None:
+def test_view_flag_defaults_to_first_and_supports_index(tmp_path: Path) -> None:
     opened: list[Path] = []
 
     def fake_open(path: Path) -> bool:
@@ -414,7 +508,7 @@ def test_view_flag_opens_first_match_in_browser(tmp_path: Path) -> None:
     out = io.StringIO()
     err = io.StringIO()
     code = run(
-        ["--no-color", "--view", "alpha"],
+        ["-n", "-v", "alpha"],
         providers=_sample_providers(tmp_path),
         out_stream=out,
         err_stream=err,
@@ -430,39 +524,29 @@ def test_view_flag_opens_first_match_in_browser(tmp_path: Path) -> None:
     assert "scrollToBottom(true)" in html_text
     assert "Opening [codex]" in err.getvalue()
 
-
-def test_view_with_pick_opens_selected_session(tmp_path: Path) -> None:
-    opened: list[Path] = []
-
-    def fake_open(path: Path) -> bool:
-        opened.append(path)
-        return True
-
-    out = io.StringIO()
-    err = io.StringIO()
-    code = run(
-        ["--no-color", "-p", "-v", "alpha"],
+    opened.clear()
+    code2 = run(
+        ["-v", "2", "alpha"],
         providers=_sample_providers(tmp_path),
-        out_stream=out,
-        err_stream=err,
-        input_fn=lambda _: "2",
-        is_tty=True,
+        out_stream=io.StringIO(),
+        err_stream=io.StringIO(),
+        is_tty=False,
         browser_opener=fake_open,
         view_output_dir=tmp_path / "views",
     )
-    assert code == 0
+    assert code2 == 0
     assert len(opened) == 1
     assert "Fix alpha parser bug" in opened[0].read_text(encoding="utf-8")
 
 
-def test_view_dry_run_and_browser_failure_and_resume_conflict(tmp_path: Path) -> None:
+def test_view_dry_run_browser_failure_and_mutually_exclusive_actions(tmp_path: Path) -> None:
     def fail_open(_path: Path) -> bool:
         raise AssertionError("dry-run should not open browser")
 
     out = io.StringIO()
     err = io.StringIO()
     code = run(
-        ["--no-color", "--view", "--dry-run", "beta"],
+        ["-vd", "beta"],
         providers=_sample_providers(tmp_path),
         out_stream=out,
         err_stream=err,
@@ -477,7 +561,7 @@ def test_view_dry_run_and_browser_failure_and_resume_conflict(tmp_path: Path) ->
 
     err_fail = io.StringIO()
     fail_code = run(
-        ["--no-color", "--view", "beta"],
+        ["-v", "beta"],
         providers=_sample_providers(tmp_path),
         out_stream=io.StringIO(),
         err_stream=err_fail,
@@ -489,6 +573,7 @@ def test_view_dry_run_and_browser_failure_and_resume_conflict(tmp_path: Path) ->
     assert "could not open default browser" in err_fail.getvalue()
     assert "file://" in err_fail.getvalue()
 
-    with pytest.raises(SystemExit) as exc_info:
-        run(["-r", "-v", "alpha"], providers=_sample_providers(tmp_path))
-    assert exc_info.value.code == 2
+    for conflict in (["-r", "-v", "alpha"], ["-rv", "alpha"], ["-r", "-j", "alpha"]):
+        with pytest.raises(SystemExit) as exc_info:
+            run(conflict, providers=_sample_providers(tmp_path))
+        assert exc_info.value.code == 2

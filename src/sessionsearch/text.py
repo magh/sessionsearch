@@ -182,8 +182,8 @@ def cwd_matches(session_cwd: str | None, cwd_filter: str | None) -> bool:
         return True
     if not session_cwd:
         return False
-    norm_filter = os.path.normpath(os.path.expanduser(cwd_filter))
-    norm_session = os.path.normpath(os.path.expanduser(session_cwd))
+    norm_filter = os.path.abspath(os.path.expanduser(cwd_filter))
+    norm_session = os.path.abspath(os.path.expanduser(session_cwd))
     if norm_session == norm_filter:
         return True
     return norm_session.startswith(norm_filter + os.sep)
