@@ -47,6 +47,32 @@ class SessionMatch:
 
 
 @dataclass(frozen=True, slots=True)
+class SessionEvent:
+    """A single normalized entry in a session transcript."""
+
+    kind: str
+    content: str
+    timestamp: datetime | None = None
+    title: str | None = None
+    call_id: str | None = None
+    detail: str | None = None
+    status: str | None = None
+    metadata: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class SessionTranscript:
+    """Full normalized transcript for a single session."""
+
+    match: SessionMatch
+    events: tuple[SessionEvent, ...]
+    created_at: datetime | None = None
+    model: str | None = None
+    source_path: str | None = None
+    metadata: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
 class AgentStatus:
     """Discovery status of a single agent provider on the current machine."""
 

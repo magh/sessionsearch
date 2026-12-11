@@ -4,7 +4,8 @@ Search local AI coding agent sessions for a string and resume the matching conve
 
 - **Default**: prints a numbered list of matching sessions with timestamps, working directories, and highlighted match snippets.
 - **`-r` / `--resume`**: automatically resumes the first (most recent) matching session with its agent.
-- **`-p` / `--pick`**: prints the numbered list and prompts you to pick one session to resume.
+- **`-p` / `--pick`**: prints the numbered list and prompts you to pick one session to resume (or view when combined with `--view`).
+- **`-v` / `--view`**: renders a matching session as a formatted static HTML page and opens it in your default browser, scrolled to the bottom.
 
 ## Supported Agents
 
@@ -42,6 +43,15 @@ sessionsearch -r "search term"
 
 # Show matches and prompt to pick one by number
 sessionsearch -p "search term"
+
+# Open the most recent matching session in the default browser
+sessionsearch --view "search term"
+
+# Pick from recent sessions and view the chosen one in the browser
+sessionsearch -p -v
+
+# Generate the static HTML file and print its path without opening a browser
+sessionsearch --view --dry-run "search term"
 
 # Search only Copilot CLI sessions
 sessionsearch -a copilot "search term"

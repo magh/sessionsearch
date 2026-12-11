@@ -28,8 +28,10 @@ from sessionsearch.text import (
     highlight_match,
     shorten_path,
 )
+from sessionsearch.viewer import open_in_browser, write_session_html
 
 Launcher = Callable[[list[str], Path | None], int]
+BrowserOpener = Callable[[Path], bool]
 InputFn = Callable[[str], str]
 
 _MIN_DT = datetime.min.replace(tzinfo=UTC)
@@ -190,6 +192,51 @@ def resume_session(
     return run_fn(cmd, cwd)
 
 
+def view_session(
+    provider: SessionProvider,
+    match: SessionMatch,
+    *,
+    query: str = "",
+    dry_run: bool = False,
+    use_color: bool = False,
+    out_stream: TextIO | None = None,
+    err_stream: TextIO | None = None,
+    browser_opener: BrowserOpener | None = None,
+    output_dir: Path | None = None,
+) -> int:
+    """Render the selected session to a static HTML file and open it in the browser."""
+    out = out_stream if out_stream is not None else sys.stdout
+    err = err_stream if err_stream is not None else sys.stderr
+    transcript = provider.load_session(match)
+    resume_cmd = format_command(provider.resume_command(match), provider.resume_cwd(match))
+    html_path = write_session_html(
+        transcript,
+        resume_cmd=resume_cmd,
+        query=query,
+        output_dir=output_dir,
+    )
+
+    if dry_run:
+        print(str(html_path), file=out)
+        return 0
+
+    agent_color = AGENT_COLORS.get(match.agent, ANSI_CYAN)
+    badge = colorize(f"[{match.agent}]", agent_color, use_color=use_color)
+    print(
+        f"Opening {badge} {match.title} ({_short_id(match.session_id)}) -> {html_path}",
+        file=err,
+    )
+    open_fn = browser_opener if browser_opener is not None else open_in_browser
+    if not open_fn(html_path):
+        uri = html_path.resolve().as_uri()
+        print(
+            f"Error: could not open default browser.\nOpen manually: {uri}",
+            file=err,
+        )
+        return 1
+    return 0
+
+
 def _print_agents_table(
     providers: Sequence[SessionProvider],
     *,
@@ -288,12 +335,24 @@ def build_parser() -> argparse.ArgumentParser:
         "-p",
         "--pick",
         action="store_true",
-        help="Prompt to pick a matching session by number and resume it.",
+        help=(
+            "Prompt to pick a matching session by number "
+            "(resumes by default, or opens in browser with --view)."
+        ),
+    )
+    parser.add_argument(
+        "-v",
+        "--view",
+        action="store_true",
+        help=(
+            "Render the matching session as a formatted static HTML page "
+            "and open it in the default browser."
+        ),
     )
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Print the resume command instead of executing it.",
+        help="Print the resume command (or generated HTML path with --view) without executing it.",
     )
     parser.add_argument(
         "--json",
@@ -317,12 +376,17 @@ def run(
     input_fn: InputFn = input,
     is_tty: bool | None = None,
     launcher: Launcher | None = None,
+    browser_opener: BrowserOpener | None = None,
+    view_output_dir: Path | None = None,
 ) -> int:
     """Execute the sessionsearch CLI and return an exit status code."""
     out = out_stream if out_stream is not None else sys.stdout
     err = err_stream if err_stream is not None else sys.stderr
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
+
+    if args.resume and args.view:
+        parser.error("argument -v/--view: not allowed with argument -r/--resume")
 
     all_providers = providers if providers is not None else default_providers()
     try:
@@ -386,6 +450,20 @@ def run(
             launcher=launcher,
         )
 
+    if args.view and not args.pick:
+        match = matches[0]
+        return view_session(
+            provider_by_name[match.agent],
+            match,
+            query=query,
+            dry_run=args.dry_run,
+            use_color=use_color,
+            out_stream=out,
+            err_stream=err,
+            browser_opener=browser_opener,
+            output_dir=view_output_dir,
+        )
+
     for idx, match in enumerate(matches, start=1):
         entry = format_match_entry(
             idx,
@@ -415,6 +493,19 @@ def run(
         return 0
 
     chosen = matches[picked_index]
+    if args.view:
+        return view_session(
+            provider_by_name[chosen.agent],
+            chosen,
+            query=query,
+            dry_run=args.dry_run,
+            use_color=use_color,
+            out_stream=out,
+            err_stream=err,
+            browser_opener=browser_opener,
+            output_dir=view_output_dir,
+        )
+
     return resume_session(
         provider_by_name[chosen.agent],
         chosen,

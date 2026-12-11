@@ -7,8 +7,8 @@ import os
 from datetime import UTC, datetime
 from pathlib import Path
 
-from sessionsearch.models import SearchOptions, SessionMatch
-from sessionsearch.providers.base import SessionProvider
+from sessionsearch.models import SearchOptions, SessionEvent, SessionMatch, SessionTranscript
+from sessionsearch.providers.base import SessionProvider, extract_content_events
 from sessionsearch.text import (
     clean_title,
     contains_query,
@@ -165,4 +165,84 @@ class PiProvider(SessionProvider):
             snippet=best_snippet,
             match_source=best_source,
             resume_target=str(path),
+        )
+
+    def _find_session_file(self, match: SessionMatch) -> Path | None:
+        if match.resume_target:
+            candidate = Path(match.resume_target)
+            if candidate.is_file():
+                return candidate
+        if self.sessions_dir.is_dir():
+            for path in self.sessions_dir.rglob("*.jsonl"):
+                if match.session_id in path.stem:
+                    return path
+        return None
+
+    def load_session(self, match: SessionMatch) -> SessionTranscript:
+        path = self._find_session_file(match)
+        if path is None:
+            return super().load_session(match)
+
+        events: list[SessionEvent] = []
+        created_at: datetime | None = None
+        model: str | None = None
+
+        try:
+            with path.open(encoding="utf-8", errors="replace") as fh:
+                for raw_line in fh:
+                    raw_line = raw_line.strip()
+                    if not raw_line:
+                        continue
+                    try:
+                        obj = json.loads(raw_line)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(obj, dict):
+                        continue
+                    ts = parse_timestamp(obj.get("timestamp"))
+                    if created_at is None and ts is not None:
+                        created_at = ts
+                    ev_type = obj.get("type")
+                    if ev_type == "model_change":
+                        m = obj.get("modelId") or obj.get("model")
+                        if isinstance(m, str) and m:
+                            model = m
+                    elif ev_type == "message":
+                        msg = obj.get("message")
+                        if not isinstance(msg, dict):
+                            continue
+                        role = str(msg.get("role") or "")
+                        if role not in ("user", "assistant", "toolResult", "tool"):
+                            continue
+                        if isinstance(msg.get("model"), str) and msg["model"]:
+                            model = msg["model"]
+                        if role in ("toolResult", "tool"):
+                            cid = str(msg.get("toolCallId") or "") or None
+                            tname = str(msg.get("toolName") or "") or None
+                            text = extract_text_from_content(msg.get("content"))
+                            is_err = bool(msg.get("isError"))
+                            events.append(
+                                SessionEvent(
+                                    kind="tool_result",
+                                    title=tname,
+                                    content=text,
+                                    call_id=cid,
+                                    status="error" if is_err else "ok",
+                                    timestamp=ts,
+                                )
+                            )
+                        else:
+                            events.extend(
+                                extract_content_events(role, msg.get("content"), timestamp=ts)
+                            )
+        except OSError:
+            return super().load_session(match)
+
+        return SessionTranscript(
+            match=match,
+            events=tuple(events),
+            created_at=created_at,
+            model=model,
+            source_path=str(path),
+            metadata=dict(match.extra),
         )

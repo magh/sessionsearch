@@ -7,8 +7,8 @@ import os
 from datetime import UTC, datetime
 from pathlib import Path
 
-from sessionsearch.models import SearchOptions, SessionMatch
-from sessionsearch.providers.base import SessionProvider
+from sessionsearch.models import SearchOptions, SessionEvent, SessionMatch, SessionTranscript
+from sessionsearch.providers.base import SessionProvider, extract_content_events
 from sessionsearch.text import (
     clean_title,
     contains_query,
@@ -175,4 +175,82 @@ class ClaudeCodeProvider(SessionProvider):
             match_source=best_source,
             resume_target=str(path),
             extra=extra,
+        )
+
+    def _find_session_file(self, match: SessionMatch) -> Path | None:
+        if match.resume_target:
+            candidate = Path(match.resume_target)
+            if candidate.is_file():
+                return candidate
+        if self.projects_dir.is_dir():
+            for path in self.projects_dir.rglob(f"{match.session_id}.jsonl"):
+                if path.is_file():
+                    return path
+        return None
+
+    def load_session(self, match: SessionMatch) -> SessionTranscript:
+        path = self._find_session_file(match)
+        if path is None:
+            return super().load_session(match)
+
+        events: list[SessionEvent] = []
+        created_at: datetime | None = None
+        model: str | None = None
+        metadata: dict[str, str] = dict(match.extra)
+
+        try:
+            with path.open(encoding="utf-8", errors="replace") as fh:
+                for raw_line in fh:
+                    raw_line = raw_line.strip()
+                    if not raw_line:
+                        continue
+                    try:
+                        obj = json.loads(raw_line)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(obj, dict) or obj.get("isSidechain") is True:
+                        continue
+                    ts = parse_timestamp(obj.get("timestamp"))
+                    if created_at is None and ts is not None:
+                        created_at = ts
+                    if isinstance(obj.get("gitBranch"), str) and obj["gitBranch"]:
+                        metadata.setdefault("branch", obj["gitBranch"])
+                    rec_type = obj.get("type")
+                    if rec_type == "summary":
+                        sum_val = obj.get("summary")
+                        if isinstance(sum_val, str) and sum_val.strip():
+                            events.append(
+                                SessionEvent(
+                                    kind="info",
+                                    title="Summary",
+                                    content=sum_val.strip(),
+                                    timestamp=ts,
+                                )
+                            )
+                    elif rec_type in ("user", "assistant"):
+                        msg = obj.get("message")
+                        ev_meta: dict[str, str] = {}
+                        if isinstance(msg, dict):
+                            msg_model = msg.get("model")
+                            if isinstance(msg_model, str) and msg_model:
+                                model = msg_model
+                                ev_meta["model"] = msg_model
+                            content = msg.get("content")
+                        else:
+                            content = obj.get("content")
+                        events.extend(
+                            extract_content_events(
+                                str(rec_type), content, timestamp=ts, metadata=ev_meta
+                            )
+                        )
+        except OSError:
+            return super().load_session(match)
+
+        return SessionTranscript(
+            match=match,
+            events=tuple(events),
+            created_at=created_at,
+            model=model,
+            source_path=str(path),
+            metadata=metadata,
         )

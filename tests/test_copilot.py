@@ -204,3 +204,93 @@ def test_copilot_searches_turns_checkpoints_files_and_unindexed_state(tmp_path: 
     assert len(all_sessions) == 3
     filtered = provider.search(SearchOptions(query="", cwd_filter="/home/user/proj-alpha"))
     assert [m.session_id for m in filtered] == ["11111111-1111-1111-1111-111111111111"]
+
+
+def test_copilot_load_session_from_events_and_sqlite_fallback(tmp_path: Path) -> None:
+    _create_copilot_db(tmp_path / "session-store.db")
+
+    state_dir = tmp_path / "session-state" / "44444444-4444-4444-4444-444444444444"
+    state_dir.mkdir(parents=True)
+    (state_dir / "workspace.yaml").write_text(
+        "id: 44444444-4444-4444-4444-444444444444\ncwd: /home/user/proj-delta\nbranch: feat/view\n",
+        encoding="utf-8",
+    )
+    (state_dir / "events.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "type": "session.start",
+                        "timestamp": "2026-12-10T09:00:00Z",
+                        "data": {"selectedModel": "claude-sonnet-5", "copilotVersion": "1.0.124"},
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "user.message",
+                        "timestamp": "2026-12-10T09:00:05Z",
+                        "data": {"content": "Show disk usage"},
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "assistant.message",
+                        "timestamp": "2026-12-10T09:00:06Z",
+                        "data": {
+                            "model": "claude-sonnet-5",
+                            "reasoningText": "Run df -h to check disk usage.",
+                            "content": "Checking disk usage now.",
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "tool.execution_start",
+                        "timestamp": "2026-12-10T09:00:07Z",
+                        "data": {
+                            "toolCallId": "tc-1",
+                            "toolName": "bash",
+                            "toolTitle": "Check disk",
+                            "arguments": {"command": "df -h"},
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "tool.execution_complete",
+                        "timestamp": "2026-12-10T09:00:08Z",
+                        "data": {
+                            "toolCallId": "tc-1",
+                            "success": True,
+                            "result": {"content": "/dev/sda1 42%"},
+                        },
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    provider = CopilotProvider(base_dir=tmp_path)
+
+    # Full load from events.jsonl
+    ev_match = provider.search(SearchOptions(query="disk usage"))[0]
+    transcript = provider.load_session(ev_match)
+    assert transcript.model == "claude-sonnet-5"
+    assert [e.kind for e in transcript.events] == [
+        "user",
+        "reasoning",
+        "assistant",
+        "tool_call",
+        "tool_result",
+    ]
+    assert transcript.events[3].call_id == "tc-1"
+    assert transcript.events[4].content == "/dev/sda1 42%"
+
+    # Fallback load from session-store.db (no events.jsonl for this session)
+    db_match = provider.search(SearchOptions(query="oracle_schema_v4"))[0]
+    db_transcript = provider.load_session(db_match)
+    kinds = [e.kind for e in db_transcript.events]
+    assert "checkpoint" in kinds
+    assert "info" in kinds  # Modified Files summary

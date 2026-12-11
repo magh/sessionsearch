@@ -8,9 +8,10 @@ import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
 
-from sessionsearch.models import SearchOptions, SessionMatch
+from sessionsearch.models import SearchOptions, SessionEvent, SessionMatch, SessionTranscript
 from sessionsearch.providers.base import (
     SessionProvider,
+    format_json_detail,
     open_sqlite_readonly,
     sql_contains_expr,
     sqlite_table_exists,
@@ -477,3 +478,388 @@ class CopilotProvider(SessionProvider):
             match_source=best_source,
             extra=extra,
         )
+
+    def load_session(self, match: SessionMatch) -> SessionTranscript:
+        session_dir = self.state_dir / match.session_id
+        events_path = session_dir / "events.jsonl"
+        if events_path.is_file() and events_path.stat().st_size > 0:
+            transcript = self._load_from_events_jsonl(match, session_dir, events_path)
+            if transcript.events:
+                return transcript
+        db_transcript = self._load_from_sqlite(match)
+        if db_transcript is not None:
+            return db_transcript
+        return super().load_session(match)
+
+    def _load_from_events_jsonl(
+        self,
+        match: SessionMatch,
+        session_dir: Path,
+        events_path: Path,
+    ) -> SessionTranscript:
+        meta_yaml = _parse_workspace_yaml(session_dir / "workspace.yaml")
+        metadata: dict[str, str] = {}
+        for key in ("repository", "branch"):
+            val = meta_yaml.get(key) or match.extra.get(key)
+            if val:
+                metadata[key] = val
+
+        created_at = parse_timestamp(meta_yaml.get("created_at"))
+        model: str | None = None
+        events: list[SessionEvent] = []
+        seen_tool_starts: set[str] = set()
+        pending_requests: dict[str, SessionEvent] = {}
+
+        try:
+            with events_path.open(encoding="utf-8", errors="replace") as fh:
+                for raw_line in fh:
+                    raw_line = raw_line.strip()
+                    if not raw_line:
+                        continue
+                    try:
+                        obj = json.loads(raw_line)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(obj, dict):
+                        continue
+                    ev_type = str(obj.get("type") or "")
+                    data = obj.get("data")
+                    if not isinstance(data, dict):
+                        continue
+                    ts = parse_timestamp(obj.get("timestamp"))
+                    if created_at is None and ts is not None:
+                        created_at = ts
+
+                    if ev_type == "session.start":
+                        start_ts = parse_timestamp(data.get("startTime"))
+                        if start_ts is not None:
+                            created_at = start_ts
+                        sel_model = data.get("selectedModel")
+                        if isinstance(sel_model, str) and sel_model:
+                            model = sel_model
+                        ver = data.get("copilotVersion")
+                        if isinstance(ver, str) and ver:
+                            metadata["copilot_version"] = ver
+                        effort = data.get("reasoningEffort")
+                        if isinstance(effort, str) and effort:
+                            metadata["reasoning_effort"] = effort
+                        ctx = data.get("context")
+                        if isinstance(ctx, dict):
+                            for key in ("branch", "repository"):
+                                val = ctx.get(key)
+                                if isinstance(val, str) and val and key not in metadata:
+                                    metadata[key] = val
+                    elif ev_type == "session.model_change":
+                        new_model = data.get("newModel")
+                        if isinstance(new_model, str) and new_model:
+                            model = new_model
+                            if data.get("source") != "startup":
+                                events.append(
+                                    SessionEvent(
+                                        kind="info",
+                                        title="Model changed",
+                                        content=f"Switched model to {new_model}",
+                                        timestamp=ts,
+                                    )
+                                )
+                    elif ev_type == "user.message":
+                        content = data.get("content")
+                        if isinstance(content, str) and content.strip():
+                            events.append(
+                                SessionEvent(kind="user", content=content, timestamp=ts)
+                            )
+                    elif ev_type == "assistant.message":
+                        ev_model = data.get("model")
+                        ev_meta: dict[str, str] = {}
+                        if isinstance(ev_model, str) and ev_model:
+                            model = ev_model
+                            ev_meta = {"model": ev_model}
+                        reasoning = data.get("reasoningText")
+                        if isinstance(reasoning, str) and reasoning.strip():
+                            events.append(
+                                SessionEvent(
+                                    kind="reasoning",
+                                    title="Reasoning",
+                                    content=reasoning,
+                                    timestamp=ts,
+                                    metadata=ev_meta,
+                                )
+                            )
+                        content = data.get("content")
+                        if isinstance(content, str) and content.strip():
+                            events.append(
+                                SessionEvent(
+                                    kind="assistant",
+                                    content=content,
+                                    timestamp=ts,
+                                    metadata=ev_meta,
+                                )
+                            )
+                        tool_reqs = data.get("toolRequests")
+                        if isinstance(tool_reqs, list):
+                            for req in tool_reqs:
+                                if not isinstance(req, dict):
+                                    continue
+                                cid = str(req.get("toolCallId") or "")
+                                name = str(req.get("name") or "tool")
+                                if cid:
+                                    pending_requests[cid] = SessionEvent(
+                                        kind="tool_call",
+                                        title=name,
+                                        content="",
+                                        call_id=cid,
+                                        detail=format_json_detail(req.get("arguments")) or None,
+                                        timestamp=ts,
+                                    )
+                    elif ev_type == "tool.execution_start":
+                        call_id = str(data.get("toolCallId") or "") or None
+                        if call_id:
+                            seen_tool_starts.add(call_id)
+                            pending_requests.pop(call_id, None)
+                        tool_name = str(data.get("toolName") or "tool")
+                        tool_title = data.get("toolTitle")
+                        title_text = str(tool_title) if isinstance(tool_title, str) else ""
+                        events.append(
+                            SessionEvent(
+                                kind="tool_call",
+                                title=tool_name,
+                                content=title_text,
+                                call_id=call_id,
+                                detail=format_json_detail(data.get("arguments")) or None,
+                                timestamp=ts,
+                            )
+                        )
+                    elif ev_type == "tool.execution_complete":
+                        done_call_id = str(data.get("toolCallId") or "") or None
+                        if (
+                            done_call_id
+                            and done_call_id not in seen_tool_starts
+                            and done_call_id in pending_requests
+                        ):
+                            events.append(pending_requests.pop(done_call_id))
+                            seen_tool_starts.add(done_call_id)
+                        res = data.get("result")
+                        out_text = ""
+                        if isinstance(res, dict):
+                            raw_content = res.get("detailedContent") or res.get("content")
+                            if isinstance(raw_content, str):
+                                out_text = raw_content
+                            else:
+                                out_text = format_json_detail(res)
+                        elif isinstance(res, str):
+                            out_text = res
+                        elif res is not None:
+                            out_text = format_json_detail(res)
+                        success = data.get("success")
+                        status = "error" if success is False else "ok"
+                        events.append(
+                            SessionEvent(
+                                kind="tool_result",
+                                content=out_text,
+                                call_id=done_call_id,
+                                status=status,
+                                timestamp=ts,
+                            )
+                        )
+                    elif ev_type in ("session.error", "error"):
+                        err_msg = data.get("message") or data.get("error") or data
+                        err_text = (
+                            err_msg if isinstance(err_msg, str) else format_json_detail(err_msg)
+                        )
+                        events.append(
+                            SessionEvent(
+                                kind="info",
+                                title="Error",
+                                content=err_text,
+                                status="error",
+                                timestamp=ts,
+                            )
+                        )
+        except OSError:
+            pass
+
+        self._append_sqlite_extras(match.session_id, events, metadata)
+        return SessionTranscript(
+            match=match,
+            events=tuple(events),
+            created_at=created_at,
+            model=model,
+            source_path=str(events_path),
+            metadata=metadata,
+        )
+
+    def _append_sqlite_extras(
+        self,
+        session_id: str,
+        events: list[SessionEvent],
+        metadata: dict[str, str],
+    ) -> None:
+        conn = open_sqlite_readonly(self.db_path)
+        if conn is None:
+            return
+        try:
+            if sqlite_table_exists(conn, "session_files"):
+                file_rows = conn.execute(
+                    """
+                    SELECT DISTINCT file_path
+                    FROM session_files
+                    WHERE session_id = ?
+                    ORDER BY id ASC
+                    """,
+                    (session_id,),
+                ).fetchall()
+                files = [str(r["file_path"]) for r in file_rows if r["file_path"]]
+                if files:
+                    metadata["files_modified"] = str(len(files))
+            if sqlite_table_exists(conn, "checkpoints"):
+                cp_rows = conn.execute(
+                    """
+                    SELECT checkpoint_number, title, overview, work_done, next_steps, created_at
+                    FROM checkpoints
+                    WHERE session_id = ?
+                    ORDER BY checkpoint_number ASC
+                    """,
+                    (session_id,),
+                ).fetchall()
+                for row in cp_rows:
+                    parts: list[str] = []
+                    for label, col in (
+                        ("Overview", "overview"),
+                        ("Work Done", "work_done"),
+                        ("Next Steps", "next_steps"),
+                    ):
+                        val = row[col]
+                        if isinstance(val, str) and val.strip():
+                            parts.append(f"**{label}**\n\n{val.strip()}")
+                    if parts:
+                        cp_num = row["checkpoint_number"]
+                        cp_title = str(row["title"] or f"Checkpoint #{cp_num}")
+                        events.append(
+                            SessionEvent(
+                                kind="checkpoint",
+                                title=f"Checkpoint #{cp_num}: {cp_title}",
+                                content="\n\n".join(parts),
+                                timestamp=parse_timestamp(row["created_at"]),
+                            )
+                        )
+        except sqlite3.Error:
+            pass
+        finally:
+            conn.close()
+
+    def _load_from_sqlite(self, match: SessionMatch) -> SessionTranscript | None:
+        conn = open_sqlite_readonly(self.db_path)
+        if conn is None:
+            return None
+        try:
+            if not sqlite_table_exists(conn, "sessions"):
+                return None
+            sess_row = conn.execute(
+                """
+                SELECT id, cwd, repository, branch, summary, created_at, updated_at
+                FROM sessions
+                WHERE id = ?
+                """,
+                (match.session_id,),
+            ).fetchone()
+            if sess_row is None:
+                return None
+            created_at = parse_timestamp(sess_row["created_at"])
+            metadata: dict[str, str] = {}
+            if sess_row["repository"]:
+                metadata["repository"] = str(sess_row["repository"])
+            if sess_row["branch"]:
+                metadata["branch"] = str(sess_row["branch"])
+
+            events: list[SessionEvent] = []
+            if sqlite_table_exists(conn, "turns"):
+                turn_rows = conn.execute(
+                    """
+                    SELECT turn_index, user_message, assistant_response, timestamp
+                    FROM turns
+                    WHERE session_id = ?
+                    ORDER BY turn_index ASC
+                    """,
+                    (match.session_id,),
+                ).fetchall()
+                for row in turn_rows:
+                    ts = parse_timestamp(row["timestamp"])
+                    u_msg = row["user_message"]
+                    if isinstance(u_msg, str) and u_msg.strip():
+                        events.append(SessionEvent(kind="user", content=u_msg, timestamp=ts))
+                    a_msg = row["assistant_response"]
+                    if isinstance(a_msg, str) and a_msg.strip():
+                        events.append(SessionEvent(kind="assistant", content=a_msg, timestamp=ts))
+
+            if sqlite_table_exists(conn, "checkpoints"):
+                cp_rows = conn.execute(
+                    """
+                    SELECT checkpoint_number, title, overview, work_done,
+                           technical_details, next_steps, created_at
+                    FROM checkpoints
+                    WHERE session_id = ?
+                    ORDER BY checkpoint_number ASC
+                    """,
+                    (match.session_id,),
+                ).fetchall()
+                for row in cp_rows:
+                    parts: list[str] = []
+                    for label, col in (
+                        ("Overview", "overview"),
+                        ("Work Done", "work_done"),
+                        ("Technical Details", "technical_details"),
+                        ("Next Steps", "next_steps"),
+                    ):
+                        val = row[col]
+                        if isinstance(val, str) and val.strip():
+                            parts.append(f"**{label}**\n\n{val.strip()}")
+                    if parts:
+                        cp_num = row["checkpoint_number"]
+                        cp_title = str(row["title"] or f"Checkpoint #{cp_num}")
+                        events.append(
+                            SessionEvent(
+                                kind="checkpoint",
+                                title=f"Checkpoint #{cp_num}: {cp_title}",
+                                content="\n\n".join(parts),
+                                timestamp=parse_timestamp(row["created_at"]),
+                            )
+                        )
+
+            if sqlite_table_exists(conn, "session_files"):
+                file_rows = conn.execute(
+                    """
+                    SELECT DISTINCT file_path, tool_name
+                    FROM session_files
+                    WHERE session_id = ?
+                    ORDER BY id ASC
+                    """,
+                    (match.session_id,),
+                ).fetchall()
+                if file_rows:
+                    lines = [
+                        f"- `{r['file_path']}`"
+                        + (f" ({r['tool_name']})" if r["tool_name"] else "")
+                        for r in file_rows
+                        if r["file_path"]
+                    ]
+                    if lines:
+                        metadata["files_modified"] = str(len(lines))
+                        events.append(
+                            SessionEvent(
+                                kind="info",
+                                title="Modified Files",
+                                content="\n".join(lines),
+                            )
+                        )
+
+            return SessionTranscript(
+                match=match,
+                events=tuple(events),
+                created_at=created_at,
+                source_path=str(self.db_path),
+                metadata=metadata,
+            )
+        except sqlite3.Error:
+            return None
+        finally:
+            conn.close()

@@ -402,3 +402,93 @@ def test_search_defaults_to_10_results_with_blank_lines_between_results(tmp_path
     assert code_custom == 0
     assert "[12] [copilot]" in out_custom.getvalue()
     assert "[13]" not in out_custom.getvalue()
+
+
+def test_view_flag_opens_first_match_in_browser(tmp_path: Path) -> None:
+    opened: list[Path] = []
+
+    def fake_open(path: Path) -> bool:
+        opened.append(path)
+        return True
+
+    out = io.StringIO()
+    err = io.StringIO()
+    code = run(
+        ["--no-color", "--view", "alpha"],
+        providers=_sample_providers(tmp_path),
+        out_stream=out,
+        err_stream=err,
+        is_tty=False,
+        browser_opener=fake_open,
+        view_output_dir=tmp_path / "views",
+    )
+    assert code == 0
+    assert len(opened) == 1
+    assert opened[0].is_file()
+    html_text = opened[0].read_text(encoding="utf-8")
+    assert "Review alpha issue list" in html_text
+    assert "scrollToBottom(true)" in html_text
+    assert "Opening [codex]" in err.getvalue()
+
+
+def test_view_with_pick_opens_selected_session(tmp_path: Path) -> None:
+    opened: list[Path] = []
+
+    def fake_open(path: Path) -> bool:
+        opened.append(path)
+        return True
+
+    out = io.StringIO()
+    err = io.StringIO()
+    code = run(
+        ["--no-color", "-p", "-v", "alpha"],
+        providers=_sample_providers(tmp_path),
+        out_stream=out,
+        err_stream=err,
+        input_fn=lambda _: "2",
+        is_tty=True,
+        browser_opener=fake_open,
+        view_output_dir=tmp_path / "views",
+    )
+    assert code == 0
+    assert len(opened) == 1
+    assert "Fix alpha parser bug" in opened[0].read_text(encoding="utf-8")
+
+
+def test_view_dry_run_and_browser_failure_and_resume_conflict(tmp_path: Path) -> None:
+    def fail_open(_path: Path) -> bool:
+        raise AssertionError("dry-run should not open browser")
+
+    out = io.StringIO()
+    err = io.StringIO()
+    code = run(
+        ["--no-color", "--view", "--dry-run", "beta"],
+        providers=_sample_providers(tmp_path),
+        out_stream=out,
+        err_stream=err,
+        is_tty=False,
+        browser_opener=fail_open,
+        view_output_dir=tmp_path / "views",
+    )
+    assert code == 0
+    generated = Path(out.getvalue().strip())
+    assert generated.is_file()
+    assert "Unique beta cleanup" in generated.read_text(encoding="utf-8")
+
+    err_fail = io.StringIO()
+    fail_code = run(
+        ["--no-color", "--view", "beta"],
+        providers=_sample_providers(tmp_path),
+        out_stream=io.StringIO(),
+        err_stream=err_fail,
+        is_tty=False,
+        browser_opener=lambda _: False,
+        view_output_dir=tmp_path / "views",
+    )
+    assert fail_code == 1
+    assert "could not open default browser" in err_fail.getvalue()
+    assert "file://" in err_fail.getvalue()
+
+    with pytest.raises(SystemExit) as exc_info:
+        run(["-r", "-v", "alpha"], providers=_sample_providers(tmp_path))
+    assert exc_info.value.code == 2

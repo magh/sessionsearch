@@ -8,9 +8,11 @@ import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
 
-from sessionsearch.models import SearchOptions, SessionMatch
+from sessionsearch.models import SearchOptions, SessionEvent, SessionMatch, SessionTranscript
 from sessionsearch.providers.base import (
     SessionProvider,
+    extract_content_events,
+    format_json_detail,
     open_sqlite_readonly,
     sql_contains_expr,
     sqlite_table_columns,
@@ -287,4 +289,157 @@ class HermesProvider(SessionProvider):
             updated_at=updated_at,
             snippet=best_snippet,
             match_source=best_source,
+        )
+
+    def load_session(self, match: SessionMatch) -> SessionTranscript:
+        if self.db_path.is_file():
+            transcript = self._load_from_sqlite(match)
+            if transcript is not None:
+                return transcript
+        jsonl_path = self.sessions_dir / f"{match.session_id}.jsonl"
+        if jsonl_path.is_file():
+            return self._load_from_jsonl(match, jsonl_path)
+        return super().load_session(match)
+
+    def _load_from_sqlite(self, match: SessionMatch) -> SessionTranscript | None:
+        conn = open_sqlite_readonly(self.db_path)
+        if conn is None:
+            return None
+        try:
+            if not sqlite_table_exists(conn, "sessions"):
+                return None
+            s_cols = sqlite_table_columns(conn, "sessions")
+            select_cols = [c for c in ("id", "source", "model", "started_at") if c in s_cols]
+            s_row = conn.execute(
+                f"SELECT {', '.join(select_cols)} FROM sessions WHERE id = ?",  # nosec B608
+                (match.session_id,),
+            ).fetchone()
+            if s_row is None:
+                return None
+            row_keys = set(s_row.keys())
+            created_at = (
+                parse_timestamp(s_row["started_at"]) if "started_at" in row_keys else None
+            )
+            model = str(s_row["model"]) if "model" in row_keys and s_row["model"] else None
+            metadata = dict(match.extra)
+            if "source" in row_keys and s_row["source"]:
+                metadata["source"] = str(s_row["source"])
+
+            events: list[SessionEvent] = []
+            if sqlite_table_exists(conn, "messages"):
+                m_cols = sqlite_table_columns(conn, "messages")
+                extra_cols = [
+                    c for c in ("tool_name", "tool_call_id", "tool_calls") if c in m_cols
+                ]
+                sel = ", ".join(["role", "content", "timestamp", *extra_cols])
+                m_rows = conn.execute(
+                    f"""
+                    SELECT {sel}
+                    FROM messages
+                    WHERE session_id = ?
+                    ORDER BY timestamp ASC, id ASC
+                    """,  # nosec B608
+                    (match.session_id,),
+                ).fetchall()
+                for mrow in m_rows:
+                    mkeys = set(mrow.keys())
+                    ts = parse_timestamp(mrow["timestamp"])
+                    role = str(mrow["role"] or "")
+                    content = str(mrow["content"] or "")
+                    if role in ("user", "assistant"):
+                        if content.strip():
+                            events.append(SessionEvent(kind=role, content=content, timestamp=ts))
+                        if "tool_calls" in mkeys and mrow["tool_calls"]:
+                            try:
+                                tcs = json.loads(str(mrow["tool_calls"]))
+                            except json.JSONDecodeError:
+                                tcs = None
+                            if isinstance(tcs, list):
+                                for tc in tcs:
+                                    if not isinstance(tc, dict):
+                                        continue
+                                    fn = tc.get("function")
+                                    if isinstance(fn, dict):
+                                        tname = str(fn.get("name") or "tool")
+                                        targs = fn.get("arguments")
+                                    else:
+                                        tname = str(tc.get("name") or "tool")
+                                        targs = tc.get("arguments")
+                                    cid = str(tc.get("id") or "") or None
+                                    events.append(
+                                        SessionEvent(
+                                            kind="tool_call",
+                                            title=tname,
+                                            content="",
+                                            call_id=cid,
+                                            detail=format_json_detail(targs) or None,
+                                            timestamp=ts,
+                                        )
+                                    )
+                    elif role == "tool" and content.strip():
+                        tool_title = (
+                            str(mrow["tool_name"])
+                            if "tool_name" in mkeys and mrow["tool_name"]
+                            else None
+                        )
+                        tool_cid = (
+                            str(mrow["tool_call_id"])
+                            if "tool_call_id" in mkeys and mrow["tool_call_id"]
+                            else None
+                        )
+                        events.append(
+                            SessionEvent(
+                                kind="tool_result",
+                                title=tool_title,
+                                content=content,
+                                call_id=tool_cid,
+                                status="ok",
+                                timestamp=ts,
+                            )
+                        )
+
+            return SessionTranscript(
+                match=match,
+                events=tuple(events),
+                created_at=created_at,
+                model=model,
+                source_path=str(self.db_path),
+                metadata=metadata,
+            )
+        except sqlite3.Error:
+            return None
+        finally:
+            conn.close()
+
+    def _load_from_jsonl(self, match: SessionMatch, path: Path) -> SessionTranscript:
+        events: list[SessionEvent] = []
+        created_at: datetime | None = None
+        try:
+            with path.open(encoding="utf-8", errors="replace") as fh:
+                for raw_line in fh:
+                    raw_line = raw_line.strip()
+                    if not raw_line:
+                        continue
+                    try:
+                        obj = json.loads(raw_line)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(obj, dict):
+                        continue
+                    ts = parse_timestamp(obj.get("timestamp"))
+                    if created_at is None and ts is not None:
+                        created_at = ts
+                    role = str(obj.get("role") or "")
+                    if role in ("user", "assistant", "tool"):
+                        events.extend(
+                            extract_content_events(role, obj.get("content"), timestamp=ts)
+                        )
+        except OSError:
+            pass
+        return SessionTranscript(
+            match=match,
+            events=tuple(events),
+            created_at=created_at,
+            source_path=str(path),
+            metadata=dict(match.extra),
         )

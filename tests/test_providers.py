@@ -433,3 +433,135 @@ def test_openclaw_provider_index_and_transcript(tmp_path: Path) -> None:
     assert hits[0].session_id == "oc-sess-42"
     assert hits[0].title == "Home lab alerts"
     assert provider.resume_command(hits[0]) == ["openclaw", "resume", "agent:main:discord:dm:42"]
+
+    transcript = provider.load_session(hits[0])
+    assert len(transcript.events) == 1
+    assert transcript.events[0].kind == "user"
+    assert "alertmanager" in transcript.events[0].content
+
+
+def test_load_session_across_other_providers(tmp_path: Path) -> None:
+    # Claude Code with thinking + tool_use + tool_result
+    claude_dir = tmp_path / "claude"
+    proj = claude_dir / "projects" / "p1"
+    proj.mkdir(parents=True)
+    (proj / "cl-1.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "type": "user",
+                        "sessionId": "cl-1",
+                        "timestamp": "2026-12-03T12:00:00Z",
+                        "message": {"role": "user", "content": "Inspect config"},
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "sessionId": "cl-1",
+                        "timestamp": "2026-12-03T12:00:05Z",
+                        "message": {
+                            "role": "assistant",
+                            "model": "claude-opus-4",
+                            "content": [
+                                {"type": "thinking", "thinking": "Reading settings."},
+                                {
+                                    "type": "tool_use",
+                                    "id": "tu-1",
+                                    "name": "Read",
+                                    "input": {"path": "a.py"},
+                                },
+                                {"type": "text", "text": "Config looks valid."},
+                            ],
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "user",
+                        "sessionId": "cl-1",
+                        "timestamp": "2026-12-03T12:00:06Z",
+                        "message": {
+                            "role": "user",
+                            "content": [
+                                {"type": "tool_result", "tool_use_id": "tu-1", "content": "ok=true"}
+                            ],
+                        },
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    claude_prov = ClaudeCodeProvider(base_dir=claude_dir)
+    cl_match = claude_prov.search(SearchOptions(query="Inspect config"))[0]
+    cl_tr = claude_prov.load_session(cl_match)
+    assert cl_tr.model == "claude-opus-4"
+    assert [e.kind for e in cl_tr.events] == [
+        "user",
+        "reasoning",
+        "tool_call",
+        "assistant",
+        "tool_result",
+    ]
+
+    # Codex rollout with function_call + function_call_output
+    codex_dir = tmp_path / "codex"
+    rollout = codex_dir / "sessions" / "cdx-99.jsonl"
+    rollout.parent.mkdir(parents=True)
+    rollout.write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "timestamp": "2026-12-04T10:00:00Z",
+                        "type": "session_meta",
+                        "payload": {"id": "cdx-99", "cwd": "/work", "model": "o3"},
+                    }
+                ),
+                json.dumps(
+                    {
+                        "timestamp": "2026-12-04T10:00:01Z",
+                        "type": "response_item",
+                        "payload": {
+                            "type": "message",
+                            "role": "user",
+                            "content": [{"type": "input_text", "text": "Run tests"}],
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "timestamp": "2026-12-04T10:00:02Z",
+                        "type": "response_item",
+                        "payload": {
+                            "type": "function_call",
+                            "name": "shell",
+                            "call_id": "c1",
+                            "arguments": '{"cmd": "pytest"}',
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "timestamp": "2026-12-04T10:00:03Z",
+                        "type": "response_item",
+                        "payload": {
+                            "type": "function_call_output",
+                            "call_id": "c1",
+                            "output": "All passed",
+                        },
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    codex_prov = CodexProvider(base_dir=codex_dir)
+    cdx_match = codex_prov.search(SearchOptions(query="Run tests"))[0]
+    cdx_tr = codex_prov.load_session(cdx_match)
+    assert cdx_tr.model == "o3"
+    assert [e.kind for e in cdx_tr.events] == ["user", "tool_call", "tool_result"]

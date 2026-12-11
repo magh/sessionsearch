@@ -5,11 +5,13 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+from datetime import datetime
 from pathlib import Path
 
-from sessionsearch.models import SearchOptions, SessionMatch
+from sessionsearch.models import SearchOptions, SessionEvent, SessionMatch, SessionTranscript
 from sessionsearch.providers.base import (
     SessionProvider,
+    format_json_detail,
     open_sqlite_readonly,
     sql_contains_expr,
     sqlite_table_columns,
@@ -287,3 +289,193 @@ class OpenCodeProvider(SessionProvider):
                 )
             )
         return matches
+
+    def load_session(self, match: SessionMatch) -> SessionTranscript:
+        conn = open_sqlite_readonly(self._db_path)
+        if conn is None:
+            return super().load_session(match)
+        try:
+            if sqlite_table_exists(conn, "session"):
+                transcript = self._load_v2_session(conn, match)
+                if transcript is not None:
+                    return transcript
+            elif sqlite_table_exists(conn, "sessions"):
+                transcript = self._load_legacy_session(conn, match)
+                if transcript is not None:
+                    return transcript
+        except sqlite3.Error:
+            pass
+        finally:
+            conn.close()
+        return super().load_session(match)
+
+    def _load_v2_session(
+        self,
+        conn: sqlite3.Connection,
+        match: SessionMatch,
+    ) -> SessionTranscript | None:
+        s_cols = sqlite_table_columns(conn, "session")
+        ts_col = "time_created" if "time_created" in s_cols else "NULL AS time_created"
+        s_row = conn.execute(
+            f"SELECT id, {ts_col} FROM session WHERE id = ?",  # nosec B608
+            (match.session_id,),
+        ).fetchone()
+        if s_row is None:
+            return None
+        created_at = parse_timestamp(s_row["time_created"])
+        msg_roles: dict[str, str] = {}
+        msg_models: dict[str, str] = {}
+        model: str | None = None
+
+        if sqlite_table_exists(conn, "message"):
+            m_rows = conn.execute(
+                """
+                SELECT id, data
+                FROM message
+                WHERE session_id = ?
+                ORDER BY time_created ASC
+                """,
+                (match.session_id,),
+            ).fetchall()
+            for mrow in m_rows:
+                mid = str(mrow["id"])
+                try:
+                    mobj = json.loads(str(mrow["data"]))
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(mobj, dict):
+                    role = mobj.get("role")
+                    if isinstance(role, str) and role:
+                        msg_roles[mid] = role
+                    m_val = mobj.get("modelID") or mobj.get("model")
+                    if isinstance(m_val, str) and m_val:
+                        msg_models[mid] = m_val
+                        model = m_val
+
+        events: list[SessionEvent] = []
+        if sqlite_table_exists(conn, "part"):
+            p_rows = conn.execute(
+                """
+                SELECT message_id, data, time_created
+                FROM part
+                WHERE session_id = ?
+                ORDER BY time_created ASC
+                """,
+                (match.session_id,),
+            ).fetchall()
+            for prow in p_rows:
+                mid = str(prow["message_id"])
+                role = msg_roles.get(mid, "assistant")
+                ts = parse_timestamp(prow["time_created"])
+                ev_meta = {"model": msg_models[mid]} if mid in msg_models else {}
+                raw_data = str(prow["data"] or "")
+                try:
+                    pobj = json.loads(raw_data)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(pobj, dict):
+                    continue
+                ptype = str(pobj.get("type") or "")
+                if ptype == "reasoning":
+                    text = str(pobj.get("text") or "")
+                    if text.strip():
+                        events.append(
+                            SessionEvent(
+                                kind="reasoning",
+                                title="Reasoning",
+                                content=text,
+                                timestamp=ts,
+                                metadata=ev_meta,
+                            )
+                        )
+                elif ptype == "tool":
+                    tool_name = str(pobj.get("tool") or pobj.get("name") or "tool")
+                    cid = str(pobj.get("callID") or pobj.get("id") or "") or None
+                    state = pobj.get("state")
+                    args_obj: object = pobj.get("input")
+                    out_text = ""
+                    status = "ok"
+                    if isinstance(state, dict):
+                        if args_obj is None:
+                            args_obj = state.get("input")
+                        if state.get("status") == "error":
+                            status = "error"
+                        out_raw = state.get("output") or state.get("error")
+                        if isinstance(out_raw, str):
+                            out_text = out_raw
+                        elif out_raw is not None:
+                            out_text = format_json_detail(out_raw)
+                    events.append(
+                        SessionEvent(
+                            kind="tool_call",
+                            title=tool_name,
+                            content="",
+                            call_id=cid,
+                            detail=format_json_detail(args_obj) or None,
+                            timestamp=ts,
+                        )
+                    )
+                    if out_text:
+                        events.append(
+                            SessionEvent(
+                                kind="tool_result",
+                                content=out_text,
+                                call_id=cid,
+                                status=status,
+                                timestamp=ts,
+                            )
+                        )
+                else:
+                    text = _extract_part_text(raw_data)
+                    if text.strip():
+                        kind = "user" if role == "user" else "assistant"
+                        events.append(
+                            SessionEvent(
+                                kind=kind,
+                                content=text,
+                                timestamp=ts,
+                                metadata=ev_meta,
+                            )
+                        )
+
+        return SessionTranscript(
+            match=match,
+            events=tuple(events),
+            created_at=created_at,
+            model=model,
+            source_path=str(self._db_path),
+            metadata=dict(match.extra),
+        )
+
+    def _load_legacy_session(
+        self,
+        conn: sqlite3.Connection,
+        match: SessionMatch,
+    ) -> SessionTranscript | None:
+        if not sqlite_table_exists(conn, "messages"):
+            return None
+        m_cols = sqlite_table_columns(conn, "messages")
+        ts_sel = "created_at" if "created_at" in m_cols else "NULL AS created_at"
+        order_col = "created_at ASC" if "created_at" in m_cols else "rowid ASC"
+        m_rows = conn.execute(
+            f"SELECT role, parts, {ts_sel} FROM messages WHERE session_id = ? ORDER BY {order_col}",  # nosec B608
+            (match.session_id,),
+        ).fetchall()
+        events: list[SessionEvent] = []
+        created_at: datetime | None = None
+        for mrow in m_rows:
+            ts = parse_timestamp(mrow["created_at"])
+            if created_at is None and ts is not None:
+                created_at = ts
+            role = str(mrow["role"] or "assistant")
+            text = _extract_part_text(str(mrow["parts"] or ""))
+            if text.strip():
+                kind = "user" if role == "user" else "assistant"
+                events.append(SessionEvent(kind=kind, content=text, timestamp=ts))
+        return SessionTranscript(
+            match=match,
+            events=tuple(events),
+            created_at=created_at,
+            source_path=str(self._db_path),
+            metadata=dict(match.extra),
+        )
