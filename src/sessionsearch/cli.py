@@ -11,9 +11,11 @@ import subprocess  # nosec B404
 import sys
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
+from importlib.resources import files
 from pathlib import Path
 from typing import TextIO
 
+from sessionsearch.completions import SHELLS, completion_script
 from sessionsearch.models import SearchOptions, SessionMatch
 from sessionsearch.providers import SessionProvider, default_providers, resolve_providers
 from sessionsearch.text import (
@@ -37,7 +39,7 @@ _MIN_DT = datetime.min.replace(tzinfo=UTC)
 DEFAULT_LIMIT = 10
 
 _VALUE_SHORT_OPTS = frozenset({"a", "w", "l"})
-_VALUE_LONG_OPTS = frozenset({"--agent", "--workdir", "--limit"})
+_VALUE_LONG_OPTS = frozenset({"--agent", "--workdir", "--limit", "--completion"})
 _OPTIONAL_INDEX_SHORT_TO_LONG = {"r": "--resume", "v": "--view"}
 _OPTIONAL_INDEX_LONG_OPTS = frozenset({"--resume", "--view"})
 
@@ -371,6 +373,16 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Output matches as JSON.",
     )
+    action_group.add_argument(
+        "--skill",
+        action="store_true",
+        help="Print an agent skill in SKILL.md format and exit.",
+    )
+    action_group.add_argument(
+        "--completion",
+        choices=SHELLS,
+        help="Print a shell completion script for sessionsearch and ssearch and exit.",
+    )
     parser.add_argument(
         "-a",
         "--agent",
@@ -439,6 +451,13 @@ def run(
     parser = build_parser()
     raw_argv = list(argv) if argv is not None else sys.argv[1:]
     args = parser.parse_intermixed_args(_normalize_argv(raw_argv))
+
+    if args.skill:
+        out.write(files("sessionsearch").joinpath("SKILL.md").read_text(encoding="utf-8"))
+        return 0
+    if args.completion:
+        out.write(completion_script(args.completion, parser))
+        return 0
 
     all_providers = providers if providers is not None else default_providers()
     try:

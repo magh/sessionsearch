@@ -28,6 +28,33 @@ uv tool install .
 uv run sessionsearch --help
 ```
 
+## Agent skill and shell completions
+
+`sessionsearch --skill` prints a standalone `SKILL.md`. Save it in your agent's
+skills directory, for example:
+
+```sh
+mkdir -p ~/.agents/skills/sessionsearch
+sessionsearch --skill > ~/.agents/skills/sessionsearch/SKILL.md
+```
+
+To enable tab completion for both `sessionsearch` and `ssearch`, run the line
+for your shell or add it to the indicated startup file:
+
+```sh
+# Bash (~/.bashrc)
+source <(sessionsearch --completion bash)
+
+# Zsh (~/.zshrc, after compinit)
+source <(sessionsearch --completion zsh)
+
+# Fish (~/.config/fish/config.fish)
+sessionsearch --completion fish | source
+```
+
+Completions suggest flags, agent names and aliases, working directories, and
+shell names. Neither output mode reads session history.
+
 ## Usage
 
 ```bash

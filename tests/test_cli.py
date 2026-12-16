@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import io
 import json
+import shutil
+import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -391,6 +393,78 @@ def test_status_flag_and_alias_resolution(tmp_path: Path) -> None:
     )
     assert code == 0
     assert "claude-code" in out.getvalue()
+
+
+def test_skill_is_standalone_markdown_without_provider_discovery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("sessionsearch.cli.default_providers", pytest.fail)
+    out = io.StringIO()
+    assert run(["--skill"], out_stream=out, is_tty=True) == 0
+    header, body = out.getvalue().split("\n---\n", 1)
+    assert header.startswith("---\nname: sessionsearch\ndescription: ")
+    assert "sessionsearch --json" in body
+    assert "\x1b" not in out.getvalue()
+
+
+@pytest.mark.parametrize(
+    ("shell", "flags", "setup", "probe"),
+    [
+        (
+            "bash",
+            ["--noprofile", "--norc"],
+            "",
+            """complete -p sessionsearch ssearch || exit 1
+COMP_WORDS=(ssearch -a copilot,gh-)
+COMP_CWORD=2
+_sessionsearch
+[[ ${COMPREPLY[0]} == copilot,gh-copilot ]]
+""",
+        ),
+        (
+            "zsh",
+            ["-f"],
+            "autoload -Uz compinit && compinit -i -D\n",
+            "[[ -n $_comps[sessionsearch] && $_comps[sessionsearch] == $_comps[ssearch] ]]\n",
+        ),
+        (
+            "fish",
+            ["--no-config"],
+            "",
+            """complete -C 'sessionsearch --completion ba' | string match -q 'bash*'
+and complete -C 'ssearch -a copilot,gh-' | string match -q 'copilot,gh-copilot*'
+and complete -C 'ssearch --agent=pi,gh-' | string match -q -- '--agent=pi,gh-copilot*'
+""",
+        ),
+    ],
+)
+def test_shell_completion(
+    shell: str, flags: list[str], setup: str, probe: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("sessionsearch.cli.default_providers", pytest.fail)
+    out = io.StringIO()
+    assert run(["--completion", shell], out_stream=out, is_tty=True) == 0
+    executable = shutil.which(shell)
+    if not executable:
+        pytest.skip(f"{shell} is not installed")
+    subprocess.run(
+        [executable, *flags], input=setup + out.getvalue() + probe, text=True, check=True
+    )
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--completion", "unknown"],
+        ["--skill", "--completion", "bash"],
+        ["--completion", "zsh", "--resume"],
+        ["--skill", "--json"],
+    ],
+)
+def test_invalid_setup_options(argv: list[str]) -> None:
+    with pytest.raises(SystemExit) as exc_info:
+        run(argv)
+    assert exc_info.value.code == 2
 
 
 def test_dry_run_without_action_prints_commands(tmp_path: Path) -> None:
